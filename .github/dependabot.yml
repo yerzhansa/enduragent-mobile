@@ -15,14 +15,18 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
-    # The Expo SDK fixes the React and React Native versions; they move only with an SDK upgrade.
+    # The Expo SDK fixes these versions; they move only with an SDK upgrade (`expo install --fix`).
+    # Patch releases of the Expo packages stay allowed.
     ignore:
+      - dependency-name: "expo"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "expo-*"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "react"
-        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "react-dom"
       - dependency-name: "react-native"
-        update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "react-native-*"
-        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "@react-native/*"
       - dependency-name: "@types/react"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
     # Bundle compatible routine updates to keep PR volume manageable; major
