@@ -1,0 +1,42 @@
+{
+  "name": "enduragent-mobile",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "check": "turbo run typecheck && pnpm check:types && pnpm test && pnpm lint && pnpm fmt:check && pnpm check:code-quality && pnpm check:ts-only && pnpm check:package-deps && pnpm check:trademarks && pnpm check:fixture-privacy && pnpm check:test-determinism && pnpm check:tracked-ignored",
+    "check:types": "tsc -p tsconfig.check.json",
+    "test": "vitest run",
+    "lint": "oxlint",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "check:code-quality": "node tools/check-code-quality.ts",
+    "check:ts-only": "node tools/check-ts-only.ts",
+    "check:package-deps": "node tools/check-package-deps.ts",
+    "check:trademarks": "node tools/check-trademarks.ts",
+    "check:fixture-privacy": "node tools/check-fixture-privacy.ts",
+    "check:test-determinism": "node tools/check-test-determinism.ts",
+    "check:tracked-ignored": "node tools/check-tracked-ignored.ts",
+    "check:git-conventions": "node tools/check-git-conventions.ts",
+    "check:pr-policy": "node tools/check-pr-policy.ts",
+    "mobile": "pnpm --filter @enduragent/mobile",
+    "prepare": "sh -c \"if [ -f .githooks/install ]; then sh .githooks/install; fi\""
+  },
+  "devDependencies": {
+    "@cloudflare/oxlint-config": "0.4.0",
+    "@types/node": "^24.0.0",
+    "@xmldom/xmldom": "0.9.12",
+    "fast-check": "^5.0.1",
+    "oxfmt": "0.84.0",
+    "oxlint": "1.99.0",
+    "tsrs": "7.1.0",
+    "turbo": "2.11.17",
+    "typescript": "~6.0.3",
+    "vitest": "^4.1.11",
+    "zod": "^4.6.7"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@12.21.0"
+}

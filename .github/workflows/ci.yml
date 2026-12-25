@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    # `edited` reruns the policy gate when the PR description changes.
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: Optional base SHA for the changed-files checks
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  policy-gate:
+    # A dispatched run has no PR event, so it looks up the branch's open PR instead.
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Load the pull request of a dispatched run
+        id: dispatched
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          NUMBER=$(gh pr list -R "$REPO" --head "$BRANCH" --base main --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -z "$NUMBER" ]; then
+            echo "No open pull request for $BRANCH: nothing to check."
+            exit 0
+          fi
+          gh api "repos/$REPO/pulls/$NUMBER" | jq '{pull_request: .}' > "$RUNNER_TEMP/pull-request-event.json"
+          echo "event_path=$RUNNER_TEMP/pull-request-event.json" >> "$GITHUB_OUTPUT"
+      - name: Check PR policy
+        if: github.event_name == 'pull_request' || steps.dispatched.outputs.event_path != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MISSION_CONTROL_APP_ID: ${{ vars.MISSION_CONTROL_APP_ID }}
+          EVENT_PATH: ${{ steps.dispatched.outputs.event_path || github.event_path }}
+        run: node tools/check-pr-policy.ts --event-path "$EVENT_PATH"
+
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        # Reads the exact `packageManager` pin from root package.json.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.inputs.base_sha }}
+
+  test:
+    needs: [check, policy-gate]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require the checks and the PR policy gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          POLICY_GATE_RESULT: ${{ needs.policy-gate.result }}
+        run: |
+          printf 'event=%s\ncheck=%s\npolicy-gate=%s\n' "$EVENT_NAME" "$CHECK_RESULT" "$POLICY_GATE_RESULT"
+          test "$CHECK_RESULT" = success
+          if [ "$EVENT_NAME" = pull_request ]; then
+            test "$POLICY_GATE_RESULT" = success
+          else
+            test "$POLICY_GATE_RESULT" = success || test "$POLICY_GATE_RESULT" = skipped
+          fi

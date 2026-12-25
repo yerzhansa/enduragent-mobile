@@ -1,0 +1,33 @@
+#!/bin/sh
+# Install the shared pre-commit and commit-msg hooks into .git/hooks/ without
+# taking over core.hooksPath. An existing unmanaged hook is kept as *.local and
+# still runs after the managed hook.
+set -e
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 0
+
+root=$(git rev-parse --show-toplevel)
+hooks=$(git rev-parse --git-common-dir)/hooks
+
+mkdir -p "$hooks"
+
+install_hook() {
+  name=$1
+  marker=$2
+  src=$root/.githooks/$name
+  dest=$hooks/$name
+
+  if [ -f "$dest" ] && ! grep -q "$marker" "$dest"; then
+    if [ -e "$hooks/$name.local" ]; then
+      echo "enduragent: leaving unmanaged $dest in place ($name.local already exists)" >&2
+      return 0
+    fi
+    mv "$dest" "$hooks/$name.local"
+    chmod +x "$hooks/$name.local"
+  fi
+
+  cp "$src" "$dest"
+  chmod +x "$dest"
+}
+
+install_hook pre-commit enduragent-oxlint-hook
+install_hook commit-msg enduragent-commit-msg-hook
