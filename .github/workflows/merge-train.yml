@@ -31,8 +31,11 @@ jobs:
     steps:
       - name: Advance serialized merge train
         env:
-          GH_TOKEN: ${{ secrets.MERGE_TRAIN_TOKEN || secrets.GITHUB_TOKEN }}
-          HAS_CUSTOM_TOKEN: ${{ secrets.MERGE_TRAIN_TOKEN != '' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Only the merge uses the owner's token, so GitHub counts it as the owner's own action and
+          # sends no email. A fine-grained token cannot read check results, so the rest stays on GH_TOKEN.
+          MERGE_TOKEN: ${{ secrets.MERGE_TRAIN_TOKEN || secrets.GITHUB_TOKEN }}
+          HAS_MERGE_TOKEN: ${{ secrets.MERGE_TRAIN_TOKEN != '' }}
           MERGE_TRAIN_PAUSED: ${{ vars.MERGE_TRAIN_PAUSED }}
           REPO: ${{ github.repository }}
           REPO_OWNER: ${{ github.repository_owner }}
@@ -149,9 +152,9 @@ jobs:
 
             if [ "$READY" = "true" ]; then
               echo "PR #$NUM is $STATE and all required checks passed — squash-merging!"
-              gh pr merge "$NUM" -R "$REPO" --squash --delete-branch
-              # When using default GITHUB_TOKEN, push:main will not auto-trigger downstream workflows; dispatch them explicitly.
-              if [ "$HAS_CUSTOM_TOKEN" != "true" ]; then
+              GH_TOKEN="$MERGE_TOKEN" gh pr merge "$NUM" -R "$REPO" --squash --delete-branch
+              # A merge made with GITHUB_TOKEN will not auto-trigger push:main workflows; dispatch them explicitly.
+              if [ "$HAS_MERGE_TOKEN" != "true" ]; then
                 DISPATCH_FAILED=0
                 for WF in ci.yml merge-train.yml; do
                   if ! gh workflow run "$WF" -R "$REPO" --ref main; then
@@ -171,10 +174,9 @@ jobs:
               echo "PR #$NUM is BEHIND main — updating branch cleanly (1 PR at a time)."
               MAIN_SHA=$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')
               gh pr update-branch "$NUM" -R "$REPO"
-              if [ "$HAS_CUSTOM_TOKEN" != "true" ]; then
-                echo "Dispatching CI on updated branch $BRANCH (base_sha=$MAIN_SHA)..."
-                gh workflow run ci.yml -R "$REPO" --ref "$BRANCH" -f "base_sha=$MAIN_SHA" || true
-              fi
+              # GITHUB_TOKEN made this update, so CI does not start by itself.
+              echo "Dispatching CI on updated branch $BRANCH (base_sha=$MAIN_SHA)..."
+              gh workflow run ci.yml -R "$REPO" --ref "$BRANCH" -f "base_sha=$MAIN_SHA" || true
               exit 0
             fi
 
