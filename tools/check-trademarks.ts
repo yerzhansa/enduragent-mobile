@@ -1,8 +1,27 @@
 // trademark-lint:skip-file
-import ts from "typescript";
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
-import { TS_EXTS, collectFiles, ext, nonFlagArgs, runGateCli } from "./lint-fs.ts";
+import {
+  SyntaxKind,
+  getLeadingCommentRanges,
+  getTrailingCommentRanges,
+  isJsxText,
+  isNoSubstitutionTemplateLiteral,
+  isStringLiteral,
+  isTemplateHead,
+  isTemplateMiddle,
+  isTemplateTail,
+} from "typescript/ast";
+import type {
+  CommentRange,
+  Node,
+  SourceFile,
+  StringLiteral,
+  TemplateLiteralToken,
+  TextRange,
+} from "typescript/ast";
+import { TS_EXTS, collectFiles, ext, nonFlagArgs } from "./lint-fs.ts";
+import { parseSource, runCompilerGateCli } from "./typescript-compiler.ts";
 
 export interface TrademarkHit {
   readonly file: string;
@@ -67,27 +86,27 @@ function hasSkipMarker(source: string, marker: string): boolean {
   return source.slice(0, SKIP_MARKER_WINDOW).split(/\r?\n/).includes(marker);
 }
 
-function isStringToken(node: ts.Node): node is ts.LiteralLikeNode {
+function isStringToken(node: Node): node is StringLiteral | TemplateLiteralToken {
   return (
-    ts.isStringLiteral(node) ||
-    ts.isNoSubstitutionTemplateLiteral(node) ||
-    ts.isTemplateHead(node) ||
-    ts.isTemplateMiddle(node) ||
-    ts.isTemplateTail(node)
+    isStringLiteral(node) ||
+    isNoSubstitutionTemplateLiteral(node) ||
+    isTemplateHead(node) ||
+    isTemplateMiddle(node) ||
+    isTemplateTail(node)
   );
 }
 
-function isJsDocNode(node: ts.Node): boolean {
-  return node.kind >= ts.SyntaxKind.FirstJSDocNode && node.kind <= ts.SyntaxKind.LastJSDocNode;
+function isJsDocNode(node: Node): boolean {
+  return node.kind >= SyntaxKind.FirstJSDocNode && node.kind <= SyntaxKind.LastJSDocNode;
 }
 
-function collectVisibleText(sourceFile: ts.SourceFile): Array<TextSpan> {
+function collectVisibleText(sourceFile: SourceFile): Array<TextSpan> {
   const source = sourceFile.text;
   const strings: Array<TextSpan> = [];
-  const comments = new Map<number, ts.CommentRange>();
-  const jsxTexts: Array<ts.Node> = [];
+  const comments = new Map<number, CommentRange>();
+  const jsxTexts: Array<Node> = [];
 
-  function visit(node: ts.Node): void {
+  function visit(node: Node): void {
     const children = node.getChildren(sourceFile).filter((child) => !isJsDocNode(child));
     if (children.length > 0) {
       for (const child of children) {
@@ -95,7 +114,7 @@ function collectVisibleText(sourceFile: ts.SourceFile): Array<TextSpan> {
       }
       return;
     }
-    if (ts.isJsxText(node)) {
+    if (isJsxText(node)) {
       jsxTexts.push(node);
       return;
     }
@@ -103,8 +122,8 @@ function collectVisibleText(sourceFile: ts.SourceFile): Array<TextSpan> {
       strings.push({ offset: node.getStart(sourceFile) + 1, text: node.text });
     }
     const ranges = [
-      ...(ts.getLeadingCommentRanges(source, node.pos) ?? []),
-      ...(ts.getTrailingCommentRanges(source, node.end) ?? []),
+      ...(getLeadingCommentRanges(source, node.pos) ?? []),
+      ...(getTrailingCommentRanges(source, node.end) ?? []),
     ];
     for (const range of ranges) {
       comments.set(range.pos, range);
@@ -114,7 +133,7 @@ function collectVisibleText(sourceFile: ts.SourceFile): Array<TextSpan> {
 
   const isJsxTextAt = (offset: number): boolean =>
     jsxTexts.some((text) => offset >= text.pos && offset < text.end);
-  const spanOf = ({ pos, end }: ts.TextRange): TextSpan => ({
+  const spanOf = ({ pos, end }: TextRange): TextSpan => ({
     offset: pos,
     text: source.slice(pos, end),
   });
@@ -130,7 +149,7 @@ function findHitsInTsFile(file: string): Array<TrademarkHit> {
   if (hasSkipMarker(source, TS_SKIP_MARKER)) {
     return [];
   }
-  const sourceFile = ts.createSourceFile(file, source, ts.ScriptTarget.ESNext, true);
+  const sourceFile = parseSource(file, source);
   return collectVisibleText(sourceFile)
     .flatMap(matchInText)
     .map(({ offset, token }) => {
@@ -221,4 +240,4 @@ export function main(argv: ReadonlyArray<string>): number {
   return 1;
 }
 
-runGateCli(import.meta.url, main);
+runCompilerGateCli(import.meta.url, main);

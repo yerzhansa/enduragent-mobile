@@ -1,9 +1,25 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import ts from "typescript";
+import {
+  SyntaxKind,
+  isCallExpression,
+  isExportDeclaration,
+  isIdentifier,
+  isImportDeclaration,
+  isStringLiteral,
+  isStringLiteralLikeNode,
+} from "typescript/ast";
+import type { Node } from "typescript/ast";
+import { ModuleKind } from "typescript/sync";
+import type { ResolutionMode } from "typescript/sync";
 import { z } from "zod";
-import { TS_EXTS, collectFiles, ext, makeSkipCheck, nonFlagArgs, runGateCli } from "./lint-fs.ts";
+import { TS_EXTS, collectFiles, ext, makeSkipCheck, nonFlagArgs } from "./lint-fs.ts";
+import {
+  createRuntimeModuleResolver,
+  parseSource,
+  runCompilerGateCli,
+} from "./typescript-compiler.ts";
 
 export interface PackageDepRule {
   readonly ruleId: string;
@@ -74,7 +90,7 @@ interface SpecifierRef {
   readonly line: number;
   readonly column: number;
   readonly specifier: string;
-  readonly resolutionMode: ts.ResolutionMode;
+  readonly resolutionMode: ResolutionMode;
 }
 
 function isNodeSpecifier(spec: string): boolean {
@@ -123,36 +139,40 @@ function collectSpecifiers(file: string, honorSkipDirective = true): Array<Speci
   if (honorSkipDirective && isSkippedFile(source)) {
     return [];
   }
-  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.ESNext, true);
+  const sf = parseSource(file, source);
   const refs: Array<SpecifierRef> = [];
 
   function record(
-    node: ts.Node,
+    node: Node,
     specifier: string,
-    resolutionMode: ts.ResolutionMode = ts.ModuleKind.ESNext,
+    resolutionMode: ResolutionMode = ModuleKind.ESNext,
   ): void {
     const lc = sf.getLineAndCharacterOfPosition(node.getStart(sf));
     refs.push({ line: lc.line + 1, column: lc.character + 1, specifier, resolutionMode });
   }
 
-  function visit(node: ts.Node): void {
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-      record(node.moduleSpecifier, node.moduleSpecifier.text);
-    } else if (
-      ts.isExportDeclaration(node) &&
-      node.moduleSpecifier &&
-      ts.isStringLiteral(node.moduleSpecifier)
+  function visit(node: Node): void {
+    if (
+      node.kind !== SyntaxKind.JSImportDeclaration &&
+      isImportDeclaration(node) &&
+      isStringLiteral(node.moduleSpecifier)
     ) {
       record(node.moduleSpecifier, node.moduleSpecifier.text);
-    } else if (ts.isCallExpression(node)) {
-      const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
-      const isRequire = ts.isIdentifier(node.expression) && node.expression.text === "require";
+    } else if (
+      isExportDeclaration(node) &&
+      node.moduleSpecifier &&
+      isStringLiteral(node.moduleSpecifier)
+    ) {
+      record(node.moduleSpecifier, node.moduleSpecifier.text);
+    } else if (isCallExpression(node)) {
+      const isDynamicImport = node.expression.kind === SyntaxKind.ImportKeyword;
+      const isRequire = isIdentifier(node.expression) && node.expression.text === "require";
       const arg = node.arguments[0];
-      if ((isDynamicImport || isRequire) && arg !== undefined && ts.isStringLiteralLike(arg)) {
-        record(arg, arg.text, isRequire ? ts.ModuleKind.CommonJS : ts.ModuleKind.ESNext);
+      if ((isDynamicImport || isRequire) && arg !== undefined && isStringLiteralLikeNode(arg)) {
+        record(arg, arg.text, isRequire ? ModuleKind.CommonJS : ModuleKind.ESNext);
       }
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   }
   visit(sf);
   return refs;
@@ -173,17 +193,6 @@ export function checkBuiltDependencyGraph({
   const violations: Array<BuiltDependencyViolation> = [];
   const visited = new Set<string>();
   const pending = [resolve(entry)];
-  const options: ts.CompilerOptions = {
-    module: ts.ModuleKind.NodeNext,
-    moduleResolution: ts.ModuleResolutionKind.NodeNext,
-    allowJs: true,
-    resolveJsonModule: true,
-  };
-  const host: ts.ModuleResolutionHost = {
-    ...ts.sys,
-    fileExists: (file) => !/\.[cm]?tsx?$/.test(file) && ts.sys.fileExists(file),
-  };
-  const cache = ts.createModuleResolutionCache(dirname(resolve(entry)), (file) => file, options);
 
   if (!existsSync(entry)) {
     return {
@@ -193,7 +202,7 @@ export function checkBuiltDependencyGraph({
           line: 1,
           column: 1,
           specifier: entry,
-          resolutionMode: ts.ModuleKind.ESNext,
+          resolutionMode: ModuleKind.ESNext,
           message: "Missing built entry; build the package before checking dependencies",
         },
       ],
@@ -201,6 +210,7 @@ export function checkBuiltDependencyGraph({
     };
   }
 
+  const resolver = createRuntimeModuleResolver();
   while (pending.length > 0) {
     const file = pending.pop();
     if (file === undefined || visited.has(file)) {
@@ -218,13 +228,9 @@ export function checkBuiltDependencyGraph({
         violations.push({ ...ref, file, message: `Forbidden dependency reached from ${entry}` });
         continue;
       }
-      const target = ts.resolveModuleName(
+      const target = resolver.resolveModuleName(
         ref.specifier,
-        file,
-        options,
-        host,
-        cache,
-        undefined,
+        dirname(file),
         ref.resolutionMode,
       ).resolvedModule;
       if (target === undefined) {
@@ -234,6 +240,7 @@ export function checkBuiltDependencyGraph({
       pending.push(target.resolvedFileName);
     }
   }
+  resolver.dispose();
   return { violations, scannedFileCount: visited.size };
 }
 
@@ -571,4 +578,4 @@ export function main(argv: ReadonlyArray<string>): number {
   return 1;
 }
 
-runGateCli(import.meta.url, main);
+runCompilerGateCli(import.meta.url, main);

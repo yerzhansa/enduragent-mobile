@@ -269,6 +269,22 @@ describe("Rule A — real intervals.icu id shape", () => {
     expect(findIdHits([file])).toHaveLength(1);
   });
 
+  it("reads past a bare # character in a TS file", () => {
+    const id = `i${"9".repeat(9)}`;
+    const file = write("hash.ts", `const pattern = /#/;\n// athlete ${id}\n`);
+    expect(findIdHits([file])).toEqual([
+      expect.objectContaining({ file, line: 2, column: 12, rule: "intervals-id" }),
+    ]);
+  });
+
+  it("keeps the column in a TS file that starts with a byte order mark", () => {
+    const id = `i${"9".repeat(9)}`;
+    const file = write("marked.ts", `\uFEFFexport const id = "${id}";\n`);
+    expect(findIdHits([file])).toEqual([
+      expect.objectContaining({ file, line: 1, column: 21, rule: "intervals-id" }),
+    ]);
+  });
+
   it("passes short synthetic placeholders below the shape", () => {
     expect(findIdHits([write("ok.json", `{ "a": "i1", "b": "i9876543" }\n`)])).toHaveLength(0);
   });
