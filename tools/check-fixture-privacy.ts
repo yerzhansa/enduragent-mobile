@@ -11,7 +11,7 @@ import {
 import { isSafePath, isWithin, lexicalRelative } from "./fixture-privacy/path-safety.ts";
 import { DEFAULT_SCAN_PATHS } from "./fixture-privacy/repository-layout.ts";
 import { findStagedBundleHits } from "./fixture-privacy/staged-bundle.ts";
-import { runGateCli } from "./lint-fs.ts";
+import { runCompilerGateCli } from "./typescript-compiler.ts";
 
 export { findBinaryFixtureHits } from "./fixture-privacy/committed-fixtures.ts";
 export { fixturePrivacyDiagnosticForTest } from "./fixture-privacy/diagnostics.ts";
@@ -111,4 +111,4 @@ export function main(argv: ReadonlyArray<string>): number {
   return 1;
 }
 
-runGateCli(import.meta.url, main);
+runCompilerGateCli(import.meta.url, main);
