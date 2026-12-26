@@ -36,6 +36,7 @@ jobs:
           MERGE_TRAIN_PAUSED: ${{ vars.MERGE_TRAIN_PAUSED }}
           REPO: ${{ github.repository }}
           REPO_OWNER: ${{ github.repository_owner }}
+          WORKFLOW_NAME: ${{ github.workflow }}
         run: |
           set -euo pipefail
 
@@ -109,7 +110,19 @@ jobs:
               | "\(.count) \(.failed) \(.pending)"
             ')
             read -r REQ_COUNT REQ_FAILED REQ_PENDING <<< "$CHECK_SUMMARY"
-            echo "PR #$NUM mergeState=$STATE req_count=$REQ_COUNT req_failed=$REQ_FAILED req_pending=$REQ_PENDING"
+
+            # A run of this workflow started by a label is itself an unfinished check on the commit,
+            # so GitHub reports UNSTABLE. Count every other check that has not passed, latest result
+            # per check; with none, UNSTABLE is only this workflow waiting on itself.
+            OTHER_NOT_PASSED=$(printf '%s' "$PR" | jq -r --arg self "$WORKFLOW_NAME" '
+              (.statusCheckRollup // [])
+              | map(select((.workflowName // "") != $self))
+              | group_by([(.workflowName // ""), (.name // .context)])
+              | map(max_by(.startedAt // .createdAt // ""))
+              | map(select(((.conclusion // .state // "") | ascii_upcase) | IN("SUCCESS","NEUTRAL","SKIPPED") | not))
+              | length
+            ')
+            echo "PR #$NUM mergeState=$STATE req_count=$REQ_COUNT req_failed=$REQ_FAILED req_pending=$REQ_PENDING other_not_passed=$OTHER_NOT_PASSED"
 
             if [ "$STATE" = "DIRTY" ]; then
               echo "PR #$NUM has merge conflicts; removing from merge-train and advancing."
@@ -125,8 +138,17 @@ jobs:
               continue
             fi
 
-            if [ "$STATE" = "CLEAN" ] && [ "$REQ_COUNT" -ge 1 ] && [ "$REQ_PENDING" -eq 0 ]; then
-              echo "PR #$NUM is CLEAN and all required checks passed — squash-merging!"
+            READY="false"
+            if [ "$REQ_COUNT" -ge 1 ] && [ "$REQ_PENDING" -eq 0 ]; then
+              if [ "$STATE" = "CLEAN" ]; then
+                READY="true"
+              elif [ "$STATE" = "UNSTABLE" ] && [ "$OTHER_NOT_PASSED" -eq 0 ]; then
+                READY="true"
+              fi
+            fi
+
+            if [ "$READY" = "true" ]; then
+              echo "PR #$NUM is $STATE and all required checks passed — squash-merging!"
               gh pr merge "$NUM" -R "$REPO" --squash --delete-branch
               # When using default GITHUB_TOKEN, push:main will not auto-trigger downstream workflows; dispatch them explicitly.
               if [ "$HAS_CUSTOM_TOKEN" != "true" ]; then
