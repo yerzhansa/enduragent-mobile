@@ -27,6 +27,18 @@ pnpm mobile android
 
 `pnpm check` runs the type checks, the tests, lint, formatting and the repository's own checks. CI runs the same command.
 
+## Merging
+
+Add the `merge-train` label to a pull request that is ready for review. The train updates its branch when needed, waits for CI, and squash-merges it. If CI fails or the branch has conflicts, the train removes the label and leaves a comment.
+
+The train merges with the `MERGE_TRAIN_TOKEN` secret, so merges count as the owner's own. It is a fine-grained token for this repository only, with read and write access to Contents, Pull requests and Workflows. When it expires, the Merge Train run fails and the pull request stays open. Create a new token, then run:
+
+```bash
+gh secret set MERGE_TRAIN_TOKEN -R yerzhansa/enduragent-mobile
+```
+
+Without the secret, the train merges as `github-actions[bot]`.
+
 ## Licence
 
 [MIT](LICENSE)
