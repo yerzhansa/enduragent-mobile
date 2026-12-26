@@ -12,7 +12,7 @@ Enduragent for iPhone and Android, built as one Expo app. This is early work: no
 
 ## Requirements
 
-- Node 24 or later
+- Node 26 or later
 - pnpm 12
 
 ## Commands
