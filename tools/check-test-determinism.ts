@@ -1,7 +1,17 @@
-import ts from "typescript";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
-import { TS_EXTS, collectFiles, ext, nonFlagArgs, runGateCli } from "./lint-fs.ts";
+import {
+  SyntaxKind,
+  isCallExpression,
+  isIdentifier,
+  isImportDeclaration,
+  isPropertyAccessExpression,
+  isPropertyAssignment,
+  isStringLiteralLikeNode,
+} from "typescript/ast";
+import type { CallExpression, Node, SourceFile } from "typescript/ast";
+import { TS_EXTS, collectFiles, ext, nonFlagArgs } from "./lint-fs.ts";
+import { parseSource, runCompilerGateCli } from "./typescript-compiler.ts";
 
 export type TestDeterminismRule = "unrestored-fake-timers" | "vitest-isolation-weakened";
 
@@ -21,15 +31,15 @@ function normalizedRel(root: string, file: string): string {
   return relative(root, file).replaceAll("\\", "/");
 }
 
-function lineCol(sf: ts.SourceFile, node: ts.Node): { line: number; column: number } {
+function lineCol(sf: SourceFile, node: Node): { line: number; column: number } {
   const lc = sf.getLineAndCharacterOfPosition(node.getStart(sf));
   return { line: lc.line + 1, column: lc.character + 1 };
 }
 
-function isViCall(node: ts.CallExpression, method: string): boolean {
+function isViCall(node: CallExpression, method: string): boolean {
   return (
-    ts.isPropertyAccessExpression(node.expression) &&
-    ts.isIdentifier(node.expression.expression) &&
+    isPropertyAccessExpression(node.expression) &&
+    isIdentifier(node.expression.expression) &&
     node.expression.expression.text === "vi" &&
     node.expression.name.text === method
   );
@@ -56,35 +66,35 @@ function fileCallsUseRealTimers(file: string, visited: Set<string>): boolean {
   visited.add(file);
   const source = readFileSync(file, "utf8");
   if (!source.includes("useRealTimers")) {
-    const sf = ts.createSourceFile(file, source, ts.ScriptTarget.ESNext, true);
+    const sf = parseSource(file, source);
     let foundInImport = false;
-    function scanImports(node: ts.Node): void {
+    function scanImports(node: Node): void {
       if (foundInImport) {
         return;
       }
-      if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
+      if (isImportDeclaration(node) && isStringLiteralLikeNode(node.moduleSpecifier)) {
         const target = resolveRelativeTsFile(file, node.moduleSpecifier.text);
         if (target !== null && fileCallsUseRealTimers(target, visited)) {
           foundInImport = true;
         }
       }
-      ts.forEachChild(node, scanImports);
+      node.forEachChild(scanImports);
     }
     scanImports(sf);
     return foundInImport;
   }
 
-  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.ESNext, true);
+  const sf = parseSource(file, source);
   let hasCall = false;
-  function visit(node: ts.Node): void {
+  function visit(node: Node): void {
     if (hasCall) {
       return;
     }
-    if (ts.isCallExpression(node) && isViCall(node, "useRealTimers")) {
+    if (isCallExpression(node) && isViCall(node, "useRealTimers")) {
       hasCall = true;
       return;
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   }
   visit(sf);
   return hasCall;
@@ -103,19 +113,19 @@ export function findFakeTimerHits(
     if (!source.includes("useFakeTimers")) {
       continue;
     }
-    const sf = ts.createSourceFile(file, source, ts.ScriptTarget.ESNext, true);
+    const sf = parseSource(file, source);
     let firstFakePos: { line: number; column: number } | undefined;
     let hasDirectRestore = false;
 
-    function visit(node: ts.Node): void {
-      if (ts.isCallExpression(node)) {
+    function visit(node: Node): void {
+      if (isCallExpression(node)) {
         if (isViCall(node, "useFakeTimers") && firstFakePos === undefined) {
           firstFakePos = lineCol(sf, node);
         } else if (isViCall(node, "useRealTimers")) {
           hasDirectRestore = true;
         }
       }
-      ts.forEachChild(node, visit);
+      node.forEachChild(visit);
     }
     visit(sf);
 
@@ -147,15 +157,15 @@ export function findVitestConfigHits(
     }
     const rel = normalizedRel(root, file);
     const source = readFileSync(file, "utf8");
-    const sf = ts.createSourceFile(file, source, ts.ScriptTarget.ESNext, true);
+    const sf = parseSource(file, source);
     let hasForksPool = false;
     let hasIsolateTrue = false;
 
-    function visit(node: ts.Node): void {
-      if (ts.isPropertyAssignment(node) && ts.isIdentifier(node.name)) {
+    function visit(node: Node): void {
+      if (isPropertyAssignment(node) && isIdentifier(node.name)) {
         const key = node.name.text;
         if (key === "isolate") {
-          if (node.initializer.kind === ts.SyntaxKind.FalseKeyword) {
+          if (node.initializer.kind === SyntaxKind.FalseKeyword) {
             const pos = lineCol(sf, node);
             hits.push({
               file: rel,
@@ -166,16 +176,16 @@ export function findVitestConfigHits(
                 "vitest config sets isolate: false, which leaks fake timers and module singletons across files",
               fix: 'pin isolate: true and pool: "forks"',
             });
-          } else if (node.initializer.kind === ts.SyntaxKind.TrueKeyword) {
+          } else if (node.initializer.kind === SyntaxKind.TrueKeyword) {
             hasIsolateTrue = true;
           }
-        } else if (key === "pool" && ts.isStringLiteralLike(node.initializer)) {
+        } else if (key === "pool" && isStringLiteralLikeNode(node.initializer)) {
           if (node.initializer.text === "forks") {
             hasForksPool = true;
           }
         }
       }
-      ts.forEachChild(node, visit);
+      node.forEachChild(visit);
     }
     visit(sf);
 
@@ -229,4 +239,4 @@ export function main(argv: ReadonlyArray<string>): number {
   return 1;
 }
 
-runGateCli(import.meta.url, main);
+runCompilerGateCli(import.meta.url, main);

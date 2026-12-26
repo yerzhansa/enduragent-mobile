@@ -1,15 +1,55 @@
-import ts from "typescript";
+import {
+  NodeFlags,
+  SyntaxKind,
+  getCombinedNodeFlags,
+  getLeadingCommentRanges,
+  getTrailingCommentRanges,
+  isArrowFunction,
+  isAsExpression,
+  isBinaryExpression,
+  isBlock,
+  isCallExpression,
+  isCatchClause,
+  isEmptyStatement,
+  isExpressionStatement,
+  isFunctionDeclaration,
+  isFunctionExpression,
+  isIdentifier,
+  isIfStatement,
+  isLiteralExpression,
+  isParenthesizedExpression,
+  isPrefixUnaryExpression,
+  isPropertyAccessExpression,
+  isReturnStatement,
+  isThrowStatement,
+  isVariableDeclaration,
+  isVoidExpression,
+} from "typescript/ast";
+import type {
+  ArrowFunction,
+  BindingName,
+  Block,
+  CommentRange,
+  Expression,
+  FunctionDeclaration,
+  FunctionExpression,
+  Identifier,
+  Node,
+  SourceFile,
+  Statement,
+} from "typescript/ast";
+import type { Checker } from "typescript/sync";
 
-function isJsDoc(node: ts.Node): boolean {
-  return node.kind >= ts.SyntaxKind.FirstJSDocNode && node.kind <= ts.SyntaxKind.LastJSDocNode;
+function isJsDoc(node: Node): boolean {
+  return node.kind >= SyntaxKind.FirstJSDocNode && node.kind <= SyntaxKind.LastJSDocNode;
 }
 
-export function collectComments(sourceFile: ts.SourceFile): Array<string> {
+export function collectComments(sourceFile: SourceFile): Array<string> {
   const text = sourceFile.text;
-  const ranges = new Map<number, ts.CommentRange>();
+  const ranges = new Map<number, CommentRange>();
   const jsxTextSpans: Array<readonly [number, number]> = [];
 
-  function visit(node: ts.Node): void {
+  function visit(node: Node): void {
     const children = node.getChildren(sourceFile).filter((child) => !isJsDoc(child));
     if (children.length > 0) {
       for (const child of children) {
@@ -17,14 +57,14 @@ export function collectComments(sourceFile: ts.SourceFile): Array<string> {
       }
       return;
     }
-    if (node.kind === ts.SyntaxKind.JsxText) {
+    if (node.kind === SyntaxKind.JsxText) {
       jsxTextSpans.push([node.pos, node.end]);
       return;
     }
-    for (const range of ts.getLeadingCommentRanges(text, node.pos) ?? []) {
+    for (const range of getLeadingCommentRanges(text, node.pos) ?? []) {
       ranges.set(range.pos, range);
     }
-    for (const range of ts.getTrailingCommentRanges(text, node.end) ?? []) {
+    for (const range of getTrailingCommentRanges(text, node.end) ?? []) {
       ranges.set(range.pos, range);
     }
   }
@@ -36,9 +76,9 @@ export function collectComments(sourceFile: ts.SourceFile): Array<string> {
     .map((range) => text.slice(range.pos, range.end));
 }
 
-type InlineFunction = ts.ArrowFunction | ts.FunctionExpression;
-type Handler = InlineFunction | ts.FunctionDeclaration;
-export type ResolveHandler = (reference: ts.Identifier) => Handler | undefined;
+type InlineFunction = ArrowFunction | FunctionExpression;
+type Handler = InlineFunction | FunctionDeclaration;
+export type ResolveHandler = (reference: Identifier) => Handler | undefined;
 type Completion = "continues" | "returns" | "throws";
 
 interface Scenario {
@@ -46,82 +86,82 @@ interface Scenario {
   readonly isError: boolean;
 }
 
-const BOOLEAN_COMPARISONS: ReadonlyMap<ts.SyntaxKind, boolean> = new Map([
-  [ts.SyntaxKind.EqualsEqualsEqualsToken, true],
-  [ts.SyntaxKind.EqualsEqualsToken, true],
-  [ts.SyntaxKind.ExclamationEqualsEqualsToken, false],
-  [ts.SyntaxKind.ExclamationEqualsToken, false],
+const BOOLEAN_COMPARISONS: ReadonlyMap<SyntaxKind, boolean> = new Map([
+  [SyntaxKind.EqualsEqualsEqualsToken, true],
+  [SyntaxKind.EqualsEqualsToken, true],
+  [SyntaxKind.ExclamationEqualsEqualsToken, false],
+  [SyntaxKind.ExclamationEqualsToken, false],
 ]);
 
-function unwrapParentheses(expression: ts.Expression): ts.Expression {
+function unwrapParentheses(expression: Expression): Expression {
   let current = expression;
-  while (ts.isParenthesizedExpression(current)) {
+  while (isParenthesizedExpression(current)) {
     current = current.expression;
   }
   return current;
 }
 
-function refersTo(expression: ts.Expression, name: string | undefined): boolean {
+function refersTo(expression: Expression, name: string | undefined): boolean {
   const value = unwrapParentheses(expression);
-  return name !== undefined && ts.isIdentifier(value) && value.text === name;
+  return name !== undefined && isIdentifier(value) && value.text === name;
 }
 
-function booleanLiteral(expression: ts.Expression): boolean | undefined {
+function booleanLiteral(expression: Expression): boolean | undefined {
   const value = unwrapParentheses(expression);
-  if (value.kind === ts.SyntaxKind.TrueKeyword) {
+  if (value.kind === SyntaxKind.TrueKeyword) {
     return true;
   }
-  if (value.kind === ts.SyntaxKind.FalseKeyword) {
+  if (value.kind === SyntaxKind.FalseKeyword) {
     return false;
   }
   return undefined;
 }
 
-function cannotHaveEffect(expression: ts.Expression): boolean {
+function cannotHaveEffect(expression: Expression): boolean {
   const value = unwrapParentheses(expression);
   return (
-    ts.isIdentifier(value) ||
-    ts.isLiteralExpression(value) ||
-    value.kind === ts.SyntaxKind.NullKeyword ||
+    isIdentifier(value) ||
+    isLiteralExpression(value) ||
+    value.kind === SyntaxKind.NullKeyword ||
     booleanLiteral(value) !== undefined
   );
 }
 
-function isVoidWithoutEffect(expression: ts.Expression): boolean {
+function isVoidWithoutEffect(expression: Expression): boolean {
   const value = unwrapParentheses(expression);
-  return ts.isVoidExpression(value) && cannotHaveEffect(value.expression);
+  return isVoidExpression(value) && cannotHaveEffect(value.expression);
 }
 
-function isNothing(expression: ts.Expression): boolean {
+function isNothing(expression: Expression): boolean {
   const value = unwrapParentheses(expression);
   return (
-    value.kind === ts.SyntaxKind.NullKeyword ||
+    value.kind === SyntaxKind.NullKeyword ||
     refersTo(value, "undefined") ||
     isVoidWithoutEffect(value)
   );
 }
 
-function isErrorConstructor(expression: ts.Expression): boolean {
+function isErrorConstructor(expression: Expression): boolean {
   const value = unwrapParentheses(expression);
-  if (!ts.isPropertyAccessExpression(value)) {
+  if (!isPropertyAccessExpression(value)) {
     return refersTo(value, "Error");
   }
   return value.name.text === "Error" && refersTo(value.expression, "globalThis");
 }
 
-function evaluateErrorTest(condition: ts.Expression, scenario: Scenario): boolean | undefined {
+function evaluateErrorTest(condition: Expression, scenario: Scenario): boolean | undefined {
   const test = unwrapParentheses(condition);
-  if (ts.isPrefixUnaryExpression(test)) {
-    if (test.operator !== ts.SyntaxKind.ExclamationToken) {
+  if (isPrefixUnaryExpression(test)) {
+    if (test.operator !== SyntaxKind.ExclamationToken) {
       return undefined;
     }
     const operand = evaluateErrorTest(test.operand, scenario);
     return operand === undefined ? undefined : !operand;
   }
-  if (!ts.isBinaryExpression(test)) {
+  if (!isBinaryExpression(test)) {
     return undefined;
   }
-  if (test.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword) {
+  if (test.operatorToken.kind === SyntaxKind.InstanceOfKeyword) {
     return refersTo(test.left, scenario.bound) && isErrorConstructor(test.right)
       ? scenario.isError
       : undefined;
@@ -136,25 +176,25 @@ function evaluateErrorTest(condition: ts.Expression, scenario: Scenario): boolea
   return compared === undefined ? undefined : (compared === literal) === expectsEqual;
 }
 
-function completionOf(statement: ts.Statement, scenario: Scenario): Completion | undefined {
-  if (ts.isEmptyStatement(statement)) {
+function completionOf(statement: Statement, scenario: Scenario): Completion | undefined {
+  if (isEmptyStatement(statement)) {
     return "continues";
   }
-  if (ts.isBlock(statement)) {
+  if (isBlock(statement)) {
     return completionOfAll(statement.statements, scenario);
   }
-  if (ts.isExpressionStatement(statement)) {
+  if (isExpressionStatement(statement)) {
     return isVoidWithoutEffect(statement.expression) ? "continues" : undefined;
   }
-  if (ts.isThrowStatement(statement)) {
+  if (isThrowStatement(statement)) {
     return refersTo(statement.expression, scenario.bound) ? "throws" : undefined;
   }
-  if (ts.isReturnStatement(statement)) {
+  if (isReturnStatement(statement)) {
     return statement.expression === undefined || isNothing(statement.expression)
       ? "returns"
       : undefined;
   }
-  if (!ts.isIfStatement(statement)) {
+  if (!isIfStatement(statement)) {
     return undefined;
   }
   const holds = evaluateErrorTest(statement.expression, scenario);
@@ -166,7 +206,7 @@ function completionOf(statement: ts.Statement, scenario: Scenario): Completion |
 }
 
 function completionOfAll(
-  statements: ReadonlyArray<ts.Statement>,
+  statements: ReadonlyArray<Statement>,
   scenario: Scenario,
 ): Completion | undefined {
   for (const statement of statements) {
@@ -179,14 +219,14 @@ function completionOfAll(
 }
 
 function dropsEveryError(
-  block: ts.Block,
-  binding: ts.BindingName | undefined,
+  block: Block,
+  binding: BindingName | undefined,
   returnFallsThrough: boolean,
 ): boolean {
   if (block.statements.length === 0) {
     return false;
   }
-  const bound = binding !== undefined && ts.isIdentifier(binding) ? binding.text : undefined;
+  const bound = binding !== undefined && isIdentifier(binding) ? binding.text : undefined;
   const forError = completionOfAll(block.statements, { bound, isError: true });
   const forOther = completionOfAll(block.statements, { bound, isError: false });
   if (forError === undefined || forError === "throws" || forOther === undefined) {
@@ -198,15 +238,15 @@ function dropsEveryError(
   return forError !== "returns" && forOther !== "returns";
 }
 
-function isInlineFunction(node: ts.Node): node is InlineFunction {
-  return ts.isArrowFunction(node) || ts.isFunctionExpression(node);
+function isInlineFunction(node: Node): node is InlineFunction {
+  return isArrowFunction(node) || isFunctionExpression(node);
 }
 
-function rejectionHandler(node: ts.Node): ts.Expression | undefined {
-  if (!ts.isCallExpression(node)) {
+function rejectionHandler(node: Node): Expression | undefined {
+  if (!isCallExpression(node)) {
     return undefined;
   }
-  if (!ts.isPropertyAccessExpression(node.expression)) {
+  if (!isPropertyAccessExpression(node.expression)) {
     return undefined;
   }
   const method = node.expression.name.text;
@@ -220,52 +260,41 @@ function returnsNothing(handler: Handler): boolean {
   if (body === undefined) {
     return false;
   }
-  return ts.isBlock(body) ? body.statements.length === 0 : isNothing(body);
+  return isBlock(body) ? body.statements.length === 0 : isNothing(body);
 }
 
 function disguisesSwallow(handler: Handler): boolean {
   const body = handler.body;
   return (
-    body !== undefined &&
-    ts.isBlock(body) &&
-    dropsEveryError(body, handler.parameters[0]?.name, true)
+    body !== undefined && isBlock(body) && dropsEveryError(body, handler.parameters[0]?.name, true)
   );
 }
 
-export function sameFileChecker(sourceFile: ts.SourceFile): ts.TypeChecker {
-  const options: ts.CompilerOptions = { noLib: true, noResolve: true, types: [] };
-  const host: ts.CompilerHost = {
-    ...ts.createCompilerHost(options),
-    getSourceFile: (name) => (name === sourceFile.fileName ? sourceFile : undefined),
-    fileExists: () => false,
-    directoryExists: () => false,
-    readFile: () => undefined,
-  };
-  return ts.createProgram([sourceFile.fileName], options, host).getTypeChecker();
-}
-
 export function declaredHandler(
-  reference: ts.Identifier,
-  checker: ts.TypeChecker,
+  reference: Identifier,
+  sourceFile: SourceFile,
+  checker: Checker,
 ): Handler | undefined {
-  const declaration = checker.getSymbolAtLocation(reference)?.valueDeclaration;
+  const declaration = checker
+    .getSymbolAtPosition(sourceFile.fileName, reference.getStart(sourceFile))
+    ?.valueDeclaration?.resolve();
   if (declaration === undefined) {
     return undefined;
   }
-  if (ts.isFunctionDeclaration(declaration)) {
+  if (isFunctionDeclaration(declaration)) {
     return declaration;
   }
-  if (!ts.isVariableDeclaration(declaration) || declaration.initializer === undefined) {
+  if (!isVariableDeclaration(declaration) || declaration.initializer === undefined) {
     return undefined;
   }
-  if ((ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) === 0) {
+  if ((getCombinedNodeFlags(declaration) & NodeFlags.Const) === 0) {
     return undefined;
   }
   const initializer = unwrapParentheses(declaration.initializer);
   return isInlineFunction(initializer) ? initializer : undefined;
 }
 
-export function isSwallowedRejection(node: ts.Node, resolve: ResolveHandler): boolean {
+export function isSwallowedRejection(node: Node, resolve: ResolveHandler): boolean {
   const handler = rejectionHandler(node);
   if (handler === undefined) {
     return false;
@@ -273,12 +302,12 @@ export function isSwallowedRejection(node: ts.Node, resolve: ResolveHandler): bo
   if (isInlineFunction(handler)) {
     return returnsNothing(handler);
   }
-  const declared = ts.isIdentifier(handler) ? resolve(handler) : undefined;
+  const declared = isIdentifier(handler) ? resolve(handler) : undefined;
   return declared !== undefined && (returnsNothing(declared) || disguisesSwallow(declared));
 }
 
-export function isDisguisedSwallow(node: ts.Node, sourceFile: ts.SourceFile): boolean {
-  if (ts.isCatchClause(node)) {
+export function isDisguisedSwallow(node: Node, sourceFile: SourceFile): boolean {
+  if (isCatchClause(node)) {
     if (node.block.statements.length > 0) {
       return dropsEveryError(node.block, node.variableDeclaration?.name, false);
     }
@@ -290,10 +319,10 @@ export function isDisguisedSwallow(node: ts.Node, sourceFile: ts.SourceFile): bo
   return handler !== undefined && isInlineFunction(handler) && disguisesSwallow(handler);
 }
 
-export function isDoubleAssertion(node: ts.Node): boolean {
-  if (!ts.isAsExpression(node)) {
+export function isDoubleAssertion(node: Node): boolean {
+  if (!isAsExpression(node)) {
     return false;
   }
   const inner = unwrapParentheses(node.expression);
-  return ts.isAsExpression(inner) && inner.type.kind === ts.SyntaxKind.UnknownKeyword;
+  return isAsExpression(inner) && inner.type.kind === SyntaxKind.UnknownKeyword;
 }

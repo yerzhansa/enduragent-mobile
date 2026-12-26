@@ -1,9 +1,9 @@
-import ts from "typescript";
 import { spawnSync } from "node:child_process";
 import type { SpawnSyncReturns } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { Node } from "typescript/ast";
 import { z } from "zod";
 import {
   collectComments,
@@ -11,10 +11,11 @@ import {
   isDisguisedSwallow,
   isDoubleAssertion,
   isSwallowedRejection,
-  sameFileChecker,
 } from "./code-quality/syntax-patterns.ts";
 import type { ResolveHandler } from "./code-quality/syntax-patterns.ts";
-import { TS_EXTS, ext, nonFlagArgs, runGateCli } from "./lint-fs.ts";
+import { TS_EXTS, ext, nonFlagArgs } from "./lint-fs.ts";
+import { parseSource, runCompilerGateCli, sameFileProgram } from "./typescript-compiler.ts";
+import type { SameFileProgram } from "./typescript-compiler.ts";
 
 const LINT_ROOTS = ["packages", "apps", "tools"] as const;
 const OXLINT_CONFIG = "oxlint.config.ts";
@@ -215,7 +216,7 @@ function lineCount(text: string): number {
 }
 
 export function scanSource(file: string, text: string): Counts {
-  const sourceFile = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  const sourceFile = parseSource(file, text);
   const counts: Counts = {};
   const inTest = isTestPath(file);
 
@@ -228,11 +229,13 @@ export function scanSource(file: string, text: string): Counts {
     }
   }
 
-  let checker: ts.TypeChecker | undefined;
-  const resolve: ResolveHandler = (reference) =>
-    declaredHandler(reference, (checker ??= sameFileChecker(sourceFile)));
+  let program: SameFileProgram | undefined;
+  const resolve: ResolveHandler = (reference) => {
+    program ??= sameFileProgram(sourceFile);
+    return declaredHandler(reference, sourceFile, program.checker);
+  };
 
-  function visit(node: ts.Node): void {
+  function visit(node: Node): void {
     if (isSwallowedRejection(node, resolve)) {
       add(counts, "swallowed-rejection", file);
     }
@@ -242,9 +245,10 @@ export function scanSource(file: string, text: string): Counts {
     if (isDoubleAssertion(node)) {
       add(counts, "double-assertion", file);
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   }
   visit(sourceFile);
+  program?.dispose();
 
   const lines = lineCount(text);
   if (lines > FILE_LENGTH_LIMIT) {
@@ -634,4 +638,4 @@ export function main(argv: ReadonlyArray<string>, env: Env = process.env): numbe
   return wholeTreePasses && changesPass ? 0 : 1;
 }
 
-runGateCli(import.meta.url, main);
+runCompilerGateCli(import.meta.url, main);

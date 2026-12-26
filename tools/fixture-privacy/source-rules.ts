@@ -1,7 +1,18 @@
-import ts from "typescript";
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
+import {
+  LanguageVariant,
+  SyntaxKind,
+  createScanner,
+  isNoSubstitutionTemplateLiteral,
+  isStringLiteral,
+  isTemplateHead,
+  isTemplateMiddle,
+  isTemplateTail,
+} from "typescript/ast";
+import type { Node, Scanner, SourceFile } from "typescript/ast";
 import { TS_EXTS, ext, makeSkipCheck } from "../lint-fs.ts";
+import { parseSource } from "../typescript-compiler.ts";
 import type { PrivacyHit } from "./diagnostics.ts";
 
 const INTERVALS_ID_RE = /\bi\d{8,9}\b/g;
@@ -50,49 +61,49 @@ function idHit(file: string, line: number, column: number, detail: string): Priv
   };
 }
 
-function matchIdsInLiterals(sourceFile: ts.SourceFile): Array<IdMatch> {
+function matchIdsInLiterals(sourceFile: SourceFile): Array<IdMatch> {
   const matches: Array<IdMatch> = [];
-  function visit(node: ts.Node): void {
+  function visit(node: Node): void {
     if (
-      ts.isStringLiteral(node) ||
-      ts.isNoSubstitutionTemplateLiteral(node) ||
-      ts.isTemplateHead(node) ||
-      ts.isTemplateMiddle(node) ||
-      ts.isTemplateTail(node)
+      isStringLiteral(node) ||
+      isNoSubstitutionTemplateLiteral(node) ||
+      isTemplateHead(node) ||
+      isTemplateMiddle(node) ||
+      isTemplateTail(node)
     ) {
       matches.push(...matchIntervalsIds(node.text, node.getStart(sourceFile) + 1));
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   }
   visit(sourceFile);
   return matches;
 }
 
+function scanPastBareHash(scanner: Scanner): SyntaxKind {
+  const kind = scanner.scan();
+  if (kind === SyntaxKind.PrivateIdentifier && scanner.getTokenEnd() === scanner.getTokenStart()) {
+    const bareHashEnd = scanner.getTokenStart() + 1;
+    scanner.resetTokenState(bareHashEnd);
+  }
+  return kind;
+}
+
 function matchIdsInComments(source: string): Array<IdMatch> {
   const matches: Array<IdMatch> = [];
   const skipTrivia = false;
-  const scanner = ts.createScanner(
-    ts.ScriptTarget.ESNext,
-    skipTrivia,
-    ts.LanguageVariant.Standard,
-    source,
-  );
-  let kind = scanner.scan();
-  while (kind !== ts.SyntaxKind.EndOfFileToken) {
-    if (
-      kind === ts.SyntaxKind.SingleLineCommentTrivia ||
-      kind === ts.SyntaxKind.MultiLineCommentTrivia
-    ) {
+  const scanner = createScanner(skipTrivia, LanguageVariant.Standard, source);
+  let kind = scanPastBareHash(scanner);
+  while (kind !== SyntaxKind.EndOfFile) {
+    if (kind === SyntaxKind.SingleLineCommentTrivia || kind === SyntaxKind.MultiLineCommentTrivia) {
       matches.push(...matchIntervalsIds(scanner.getTokenText(), scanner.getTokenStart()));
     }
-    kind = scanner.scan();
+    kind = scanPastBareHash(scanner);
   }
   return matches;
 }
 
 function findIdHitsInTsFile(file: string, source: string): Array<PrivacyHit> {
-  const setParentNodes = true;
-  const sourceFile = ts.createSourceFile(file, source, ts.ScriptTarget.ESNext, setParentNodes);
+  const sourceFile = parseSource(file, source);
   return [...matchIdsInLiterals(sourceFile), ...matchIdsInComments(source)].map(
     ({ offset, value }) => {
       const position = sourceFile.getLineAndCharacterOfPosition(offset);
