@@ -94,10 +94,13 @@ jobs:
             STATE=$(printf '%s' "$PR" | jq -r '.mergeStateStatus')
             BRANCH=$(printf '%s' "$PR" | jq -r '.headRefName')
 
-            # Inspect the required check context: test
+            # Inspect the required check context: test. A commit can carry several results for one
+            # check (a rerun after the PR description changed, a dispatched run); only the latest counts.
             CHECK_SUMMARY=$(printf '%s' "$PR" | jq -r '
               (.statusCheckRollup // [])
               | map(select((.name // .context) as $n | ["test"] | index($n)))
+              | group_by(.name // .context)
+              | map(max_by(.startedAt // .createdAt // ""))
               | {
                   count: length,
                   failed: (map(select((.conclusion // "" | ascii_upcase) | IN("FAILURE","TIMED_OUT","CANCELLED","ACTION_REQUIRED"))) | length),
