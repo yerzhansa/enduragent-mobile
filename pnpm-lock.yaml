@@ -279,9 +279,15 @@ importers:
       '@types/node':
         specifier: ^26.0.0
         version: 26.6.12
+      fast-check:
+        specifier: ^5.0.1
+        version: 5.0.1
       typescript:
         specifier: ~7.1.2
         version: 7.1.2
+      vitest:
+        specifier: ^5.1.2
+        version: 5.1.2(@types/node@26.6.12)(vite@8.4.6(@types/node@26.6.12)(terser@5.51.4))
 
 packages:
 

@@ -24,7 +24,12 @@ const OXLINT_BIN = fileURLToPath(new URL("../node_modules/oxlint/bin/oxlint", im
 const OXFMT_BIN = fileURLToPath(new URL("../node_modules/oxfmt/bin/oxfmt", import.meta.url));
 const FORMATTED_ROOTS = ["packages/", "apps/", "tools/"] as const;
 const FILE_LENGTH_LIMIT = 800;
-const UI_ROOTS = ["apps/mobile/src/app/", "packages/ui/"] as const;
+const UI_ROOTS = [
+  "apps/mobile/src/app/",
+  "apps/mobile/src/features/",
+  "apps/mobile/src/shared/",
+  "packages/ui/",
+] as const;
 const TEST_DIRS: ReadonlySet<string> = new Set(["tests", "test", "e2e", "fixtures"]);
 const SPAWN_BUFFER = 64 * 1024 * 1024;
 const BASE_ENV = "BASE_SHA";
