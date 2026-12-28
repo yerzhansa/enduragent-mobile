@@ -6,12 +6,6 @@
     "orientation": "portrait",
     "scheme": "enduragent",
     "userInterfaceStyle": "automatic",
-    "ios": {
-      "bundleIdentifier": "icu.enduragent.mobile"
-    },
-    "android": {
-      "package": "icu.enduragent.mobile"
-    },
     "plugins": ["expo-router"],
     "experiments": {
       "typedRoutes": true
