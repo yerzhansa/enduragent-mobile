@@ -4,15 +4,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   RULES,
+  ZONES,
   checkBuiltDependencyGraph,
   checkBuiltEntries,
+  checkCompleteness,
   checkPrivatePackages,
+  externalRoot,
   main,
   matchesEntry,
   packageRoot,
   runRulesAgainst,
 } from "./check-package-deps.ts";
-import type { BuiltEntryRule, PackageDepRule } from "./check-package-deps.ts";
+import type { BuiltEntryRule, PackageDepRule, ZoneRule } from "./check-package-deps.ts";
 
 let tempDir: string;
 
@@ -35,6 +38,21 @@ function writeJson(rel: string, obj: unknown): string {
   return write(rel, JSON.stringify(obj, null, 2));
 }
 
+type ManifestBlock = Readonly<Record<string, string | null>>;
+
+function writePackage(
+  dir: string,
+  name: string,
+  extra: Readonly<Record<string, ManifestBlock>> = {},
+): void {
+  writeJson(`${dir}/package.json`, {
+    name,
+    private: true,
+    exports: { ".": "./src/index.ts" },
+    ...extra,
+  });
+}
+
 function ruleForDir(dir: string): PackageDepRule {
   const r = RULES.find((x) => x.dir === dir);
   if (!r) {
@@ -43,52 +61,57 @@ function ruleForDir(dir: string): PackageDepRule {
   return r;
 }
 
+function ruleIdsFor(rule: PackageDepRule, zones: ReadonlyArray<ZoneRule> = []): Array<string> {
+  return runRulesAgainst(tempDir, [rule], zones).violations.map(({ ruleId }) => ruleId);
+}
+
 function violationsFor(rule: PackageDepRule): number {
-  return runRulesAgainst(tempDir, [rule]).violations.length;
+  return ruleIdsFor(rule).length;
 }
 
 const rDomain = ruleForDir("packages/domain");
 const rMobile = ruleForDir("apps/mobile");
 
+const OPEN = {
+  srcOnly: true,
+  transitionalWorkspace: [],
+  allowedExternal: [],
+  forbidNode: false,
+  governDevDependencies: false,
+} as const;
+
 const hostRule: PackageDepRule = {
+  ...OPEN,
   ruleId: "R-HOST",
   dir: "packages/host",
-  srcOnly: true,
   allowedWorkspace: ["@enduragent/contract", "@enduragent/plugin-*"],
-  transitionalWorkspace: [],
-  forbidNode: false,
 };
 
 const pluginRule: PackageDepRule = {
+  ...OPEN,
   ruleId: "R-PLUGIN",
   dir: "packages/plugin-*",
-  srcOnly: true,
   allowedWorkspace: ["@enduragent/shared", "@enduragent/host/plugin"],
   allowedManifestWorkspace: ["@enduragent/shared", "@enduragent/host"],
-  transitionalWorkspace: [],
-  forbidNode: false,
 };
 
 const legacyRule: PackageDepRule = {
+  ...OPEN,
   ruleId: "R-LEGACY",
   dir: "packages/legacy",
-  srcOnly: true,
   allowedWorkspace: ["@enduragent/contract"],
   transitionalWorkspace: ["@enduragent/host", "@enduragent/shared"],
-  forbidNode: false,
 };
 
 const clientRule: PackageDepRule = {
+  ...OPEN,
   ruleId: "R-CLIENT",
   dir: "packages/client",
-  srcOnly: true,
   allowedWorkspace: ["@enduragent/contract"],
-  transitionalWorkspace: [],
-  allowedExternal: [],
   forbidNode: true,
 };
 
-describe("relative workspace imports", () => {
+describe("relative and alias imports", () => {
   it.each([
     'import { value } from "../../../apps/mobile/src/index.ts";',
     'import "../../../apps/mobile/src/index.ts";',
@@ -96,112 +119,89 @@ describe("relative workspace imports", () => {
     'export * from "../../../apps/mobile/src/index.ts";',
     'export const value = import("../../../apps/mobile/src/index.ts");',
     'export const value = require("../../../apps/mobile/src/index.ts");',
-  ])("rejects a forbidden relative edge: %s", (source) => {
-    writeJson("apps/mobile/package.json", { name: "@enduragent/mobile", private: true });
+    'import value = require("../../../apps/mobile/src/index.ts");',
+    'export type Value = import("../../../apps/mobile/src/index.ts").Value;',
+  ])("rejects a relative import of another package: %s", (source) => {
+    writePackage("apps/mobile", "@enduragent/mobile");
     write("apps/mobile/src/index.ts", "export const value = 1;");
     const file = write("packages/domain/src/bad.ts", source);
     expect(runRulesAgainst(tempDir, [rDomain]).violations).toEqual([
       expect.objectContaining({
         file,
         specifier: "../../../apps/mobile/src/index.ts",
-        ruleId: "R1",
+        ruleId: "R-ESCAPE",
       }),
     ]);
     expect(main([tempDir])).toBe(1);
   });
 
-  it("preserves same-package, shared-file, and allowed workspace imports", () => {
-    writeJson("packages/domain/package.json", { name: "@enduragent/domain", private: true });
+  it("keeps same-package imports and rejects every path out of the package", () => {
+    writePackage("packages/domain", "@enduragent/domain");
     write("packages/domain/src/index.ts", "export const value = 1;");
-    writeJson("apps/mobile/package.json", { name: "@enduragent/mobile", private: true });
+    writePackage("apps/mobile", "@enduragent/mobile");
     write(
       "apps/mobile/src/ok.ts",
       [
         'import "./helper.ts";',
         'import "../test/helper.ts";',
+        'import "@/helper.ts";',
+        'import ".";',
         'import "../../../tools/helper.ts";',
         'import "../../../packages/domain/src/index.ts";',
+        'import "@/../../../packages/domain/src/index.ts";',
+        'import "/etc/hosts";',
       ].join("\n"),
     );
-    expect(violationsFor(rMobile)).toBe(0);
-    expect(main([tempDir])).toBe(0);
+    expect(
+      runRulesAgainst(tempDir, [rMobile]).violations.map(({ specifier, ruleId }) => [
+        specifier,
+        ruleId,
+      ]),
+    ).toEqual([
+      ["../../../tools/helper.ts", "R-ESCAPE"],
+      ["../../../packages/domain/src/index.ts", "R-ESCAPE"],
+      ["@/../../../packages/domain/src/index.ts", "R-ESCAPE"],
+      ["/etc/hosts", "R-ESCAPE"],
+    ]);
   });
 
-  it("preserves transitional warnings for relative imports", () => {
-    writeJson("packages/host/package.json", { name: "@enduragent/host", private: true });
+  it("rejects a relative import even where a transitional entry names the package", () => {
+    writePackage("packages/host", "@enduragent/host");
     write("packages/legacy/src/shim.ts", 'export * from "../../host/src/index.ts";');
     const result = runRulesAgainst(tempDir, [legacyRule]);
-    expect(result.violations).toHaveLength(0);
-    expect(result.warnEdges).toEqual([{ dir: "packages/legacy", target: "@enduragent/host" }]);
+    expect(result.violations.map(({ ruleId }) => ruleId)).toEqual(["R-ESCAPE"]);
+    expect(result.warnEdges).toEqual([]);
   });
 
   it("resolves imports across workspace groups and normalizes parent segments", () => {
-    writeJson("apps/mobile/package.json", { name: "@enduragent/mobile", private: true });
+    writePackage("apps/mobile", "@enduragent/mobile");
     write(
       "packages/domain/src/bad.tsx",
       'import "../../../packages/other/../../apps/mobile/src/index.ts";',
     );
-    expect(violationsFor(rDomain)).toBe(1);
+    expect(ruleIdsFor(rDomain)).toEqual(["R-ESCAPE"]);
   });
 
   it.each([
     "src/contracts/plugin",
     "src/contracts/plugin/index.ts",
     "dist/contracts/plugin/index.js",
-  ])("maps declared export targets independently of their file name: %s", (target) => {
-    writeJson("packages/host/package.json", {
-      name: "@enduragent/host",
-      private: true,
+    "src/plugin.ts",
+    "src/index.ts",
+    "src/plugin/private.ts",
+  ])("rejects a relative path into the host, exported or not: %s", (target) => {
+    writePackage("packages/host", "@enduragent/host", {
       exports: { "./plugin": "./dist/contracts/plugin/index.js" },
     });
-    write("packages/plugin-x/src/ok.ts", `export * from "../../host/${target}";`);
-    expect(violationsFor(pluginRule)).toBe(0);
-  });
-
-  it("does not infer an allowed plugin export from a private file's name", () => {
-    writeJson("packages/host/package.json", {
-      name: "@enduragent/host",
-      private: true,
-      exports: { "./plugin": "./dist/contracts/plugin.js" },
-    });
-    write("packages/plugin-x/src/bad.ts", 'export * from "../../host/src/plugin.ts";');
-    expect(violationsFor(pluginRule)).toBe(1);
-  });
-
-  it.each(["src/plugin.ts", "src/plugin.js", "dist/plugin.js"])(
-    "allows the declared host plugin entry through %s",
-    (target) => {
-      writeJson("packages/host/package.json", {
-        name: "@enduragent/host",
-        private: true,
-        exports: { "./plugin": { types: "./dist/plugin.d.ts", import: "./dist/plugin.js" } },
-      });
-      write("packages/plugin-x/src/ok.ts", `export * from "../../host/${target}";`);
-      expect(violationsFor(pluginRule)).toBe(0);
-    },
-  );
-
-  it.each([
-    "src/index.ts",
-    "src/runtime.ts",
-    "src/plugin-internal.ts",
-    "src/plugin/private.ts",
-    "src/plugin/index.ts",
-  ])("rejects host imports outside its declared plugin entry: %s", (target) => {
-    writeJson("packages/host/package.json", {
-      name: "@enduragent/host",
-      private: true,
-      exports: { "./plugin": "./dist/plugin.js" },
-    });
     write("packages/plugin-x/src/bad.ts", `export * from "../../host/${target}";`);
-    expect(violationsFor(pluginRule)).toBe(1);
+    expect(ruleIdsFor(pluginRule)).toEqual(["R-ESCAPE"]);
   });
 });
 
 describe("R1 domain purity", () => {
   it("R1 flags a node: prefixed import", () => {
     write("packages/domain/src/bad.ts", `import { readFileSync } from "node:fs";\n`);
-    expect(violationsFor(rDomain)).toBe(1);
+    expect(ruleIdsFor(rDomain)).toEqual(["R1"]);
   });
 
   it("R1 flags a bare Node builtin import", () => {
@@ -210,10 +210,7 @@ describe("R1 domain purity", () => {
   });
 
   it("R1 flags a require() of a builtin", () => {
-    write(
-      "packages/domain/src/bad.ts",
-      `declare const require: (m: string) => unknown;\nconst fs = require("node:fs");\nexport const x = fs;\n`,
-    );
+    write("packages/domain/src/bad.ts", `const fs = require("node:fs");\nexport const x = fs;\n`);
     expect(violationsFor(rDomain)).toBe(1);
   });
 
@@ -230,19 +227,17 @@ describe("R1 domain purity", () => {
       "packages/domain/src/bad.ts",
       `import { z } from "@enduragent/mobile";\nexport const x = z;\n`,
     );
-    expect(violationsFor(rDomain)).toBe(1);
+    expect(ruleIdsFor(rDomain)).toEqual(["R1"]);
   });
 
   it.each(["dependencies", "peerDependencies", "devDependencies"])(
     "R1 flags an @enduragent dependency in the manifest: %s",
     (block) => {
       write("packages/domain/src/clean.ts", `export const x = 1;\n`);
-      writeJson("packages/domain/package.json", {
-        name: "@enduragent/domain",
-        private: true,
+      writePackage("packages/domain", "@enduragent/domain", {
         [block]: { "@enduragent/mobile": "workspace:*" },
       });
-      expect(violationsFor(rDomain)).toBe(1);
+      expect(ruleIdsFor(rDomain)).toEqual(["R1"]);
     },
   );
 
@@ -252,13 +247,25 @@ describe("R1 domain purity", () => {
       `import { z } from "zod";\nimport { helper } from "./helper.ts";\nexport const x = z ?? helper;\n`,
     );
     write("packages/domain/src/helper.ts", `export const helper = 1;\n`);
-    writeJson("packages/domain/package.json", {
-      name: "@enduragent/domain",
-      private: true,
+    writePackage("packages/domain", "@enduragent/domain", {
       dependencies: { zod: "1.0.0" },
       devDependencies: { "@types/node": "1.0.0", typescript: "1.0.0" },
     });
     expect(violationsFor(rDomain)).toBe(0);
+  });
+
+  it("R1 flags an allowed external that the manifest does not declare", () => {
+    write("packages/domain/src/bad.ts", `import { z } from "zod";\nexport const x = z;\n`);
+    writePackage("packages/domain", "@enduragent/domain", { devDependencies: { zod: "1.0.0" } });
+    expect(ruleIdsFor(rDomain)).toEqual(["R-DECLARED"]);
+  });
+
+  it("R1 flags a build tool as a source import and as a runtime dependency", () => {
+    write("packages/domain/src/bad.ts", `import ts from "typescript";\nexport const x = ts;\n`);
+    writePackage("packages/domain", "@enduragent/domain", {
+      dependencies: { typescript: "1.0.0" },
+    });
+    expect(ruleIdsFor(rDomain)).toEqual(["R1", "R1"]);
   });
 
   it.each([
@@ -269,24 +276,64 @@ describe("R1 domain purity", () => {
     "expo-constants",
     "react-native-safe-area-context",
   ])("R1 rejects a UI framework package in the manifest and the source: %s", (dependency) => {
-    writeJson("packages/domain/package.json", {
-      name: "@enduragent/domain",
-      private: true,
+    writePackage("packages/domain", "@enduragent/domain", {
       dependencies: { [dependency]: "1.0.0" },
     });
     expect(violationsFor(rDomain)).toBe(1);
     write("packages/domain/src/bad.ts", `import "${dependency}";`);
     expect(violationsFor(rDomain)).toBe(2);
   });
+});
 
-  it("R1 leaves co-located test files outside the scan", () => {
-    write(
-      "packages/domain/src/clean.test.ts",
-      `import { expect } from "vitest";\nimport { readFileSync } from "node:fs";\nexport const x = expect ?? readFileSync;\n`,
-    );
+describe("test files", () => {
+  const testSource = `import { expect } from "vitest";\nimport { readFileSync } from "node:fs";\nexport const x = expect ?? readFileSync;\n`;
+
+  it("scans a co-located test file and passes declared tools and Node builtins", () => {
+    write("packages/domain/src/clean.test.ts", testSource);
+    writePackage("packages/domain", "@enduragent/domain", {
+      devDependencies: { vitest: "1.0.0" },
+    });
     const result = runRulesAgainst(tempDir, [rDomain]);
     expect(result.violations).toEqual([]);
-    expect(result.scannedFileCount).toBe(0);
+    expect(result.scannedFileCount).toBe(1);
+  });
+
+  it("flags a test file that imports a tool its package does not declare", () => {
+    write("packages/domain/src/clean.test.ts", testSource);
+    writePackage("packages/domain", "@enduragent/domain");
+    expect(runRulesAgainst(tempDir, [rDomain]).violations).toEqual([
+      expect.objectContaining({ ruleId: "R-DECLARED", specifier: "vitest" }),
+    ]);
+  });
+
+  it("holds devDependencies to the row's lists, so a test cannot bring in a UI library", () => {
+    write("packages/domain/src/bad.test.ts", `import "react-native";\n`);
+    writePackage("packages/domain", "@enduragent/domain", {
+      devDependencies: { "react-native": "1.0.0" },
+    });
+    expect(runRulesAgainst(tempDir, [rDomain]).violations).toEqual([
+      expect.objectContaining({ ruleId: "R1", file: "packages/domain/package.json" }),
+    ]);
+  });
+
+  it.each([
+    ["a test file", "packages/client/src/a.test.ts", []],
+    ["a file in the testing folder", "packages/client/src/testing/sim.ts", []],
+    ["a source file", "packages/client/src/a.ts", ["R-TESTONLY", "R-TESTONLY", "R-TESTONLY"]],
+  ])("lets only test code import test code: %s", (_label, file, expected) => {
+    writePackage("packages/contract", "@enduragent/contract", {
+      exports: { ".": "./src/index.ts", "./testing": "./src/testing/index.ts" },
+    });
+    writePackage("packages/client", "@enduragent/client", {
+      dependencies: { "@enduragent/contract": "workspace:*" },
+    });
+    write("packages/client/src/testing/index.ts", "export const fake = 1;\n");
+    write("packages/client/src/b.test.ts", "export const helper = 1;\n");
+    write(
+      file,
+      `import "@enduragent/contract/testing";\nimport "./${file.includes("/testing/") ? "" : "testing/"}index.ts";\nimport "${file.includes("/testing/") ? "../" : "./"}b.test.ts";\n`,
+    );
+    expect(ruleIdsFor(clientRule)).toEqual(expected);
   });
 });
 
@@ -296,26 +343,51 @@ describe("R8 composition root", () => {
       "apps/mobile/src/bad.ts",
       `import { z } from "@enduragent/other";\nexport const x = z;\n`,
     );
-    expect(violationsFor(rMobile)).toBe(1);
+    expect(ruleIdsFor(rMobile)).toEqual(["R8"]);
   });
 
-  it("R8 passes importing the domain, the app framework, and node:fs", () => {
+  it("R8 passes the domain and the app framework when they are exported and declared", () => {
+    writePackage("packages/domain", "@enduragent/domain");
     write(
       "apps/mobile/src/ok.tsx",
-      `import { SPORTS } from "@enduragent/domain";\nimport { Text } from "react-native";\nimport { Stack } from "expo-router";\nimport { readFileSync } from "node:fs";\nexport const x = [SPORTS, Text, Stack, readFileSync];\n`,
+      `import { SPORTS } from "@enduragent/domain";\nimport { Text } from "react-native";\nimport { Stack } from "expo-router";\nexport const x = [SPORTS, Text, Stack];\n`,
     );
-    writeJson("apps/mobile/package.json", {
-      name: "@enduragent/mobile",
-      private: true,
-      dependencies: { "@enduragent/domain": "workspace:*", "react-native": "1.0.0" },
+    writePackage("apps/mobile", "@enduragent/mobile", {
+      dependencies: {
+        "@enduragent/domain": "workspace:*",
+        "expo-router": "1.0.0",
+        "react-native": "1.0.0",
+      },
     });
     expect(violationsFor(rMobile)).toBe(0);
   });
 
+  it.each([
+    ["a Node builtin", `import { readFileSync } from "node:fs";`, "R8"],
+    ["an external that is not on the closed list", `import pad from "left-pad";`, "R8"],
+    [
+      "a listed external that is not declared",
+      `import { Text } from "react-native";`,
+      "R-DECLARED",
+    ],
+    ["a deep path past the exports map", `import "@enduragent/domain/src/x.ts";`, "R-EXPORTS"],
+    ["a subpath the target blocks", `import "@enduragent/domain/blocked";`, "R-EXPORTS"],
+    ["an allowed package that no folder provides", `import "@enduragent/coach";`, "R-EXPORTS"],
+    ["an exported package that is not declared", `import "@enduragent/recorder";`, "R-DECLARED"],
+  ])("R8 flags %s", (_label, source, ruleId) => {
+    writePackage("packages/domain", "@enduragent/domain", {
+      exports: { ".": "./src/index.ts", "./blocked": null },
+    });
+    writePackage("packages/recorder", "@enduragent/recorder");
+    writePackage("apps/mobile", "@enduragent/mobile", {
+      dependencies: { "@enduragent/domain": "workspace:*" },
+    });
+    write("apps/mobile/src/bad.ts", `${source}\n`);
+    expect(ruleIdsFor(rMobile)).toEqual([ruleId]);
+  });
+
   it("R8 passes an exact declared public owning-package self-subpath", () => {
-    writeJson("apps/mobile/package.json", {
-      name: "@enduragent/mobile",
-      private: true,
+    writePackage("apps/mobile", "@enduragent/mobile", {
       exports: { "./home": "./src/home/index.ts" },
     });
     write(
@@ -330,9 +402,7 @@ describe("R8 composition root", () => {
     ["an undeclared owning-package subpath", "@enduragent/mobile/home/internal"],
     ["a blocked owning-package subpath", "@enduragent/mobile/blocked"],
   ])("R8 flags a self-import of %s", (_label, specifier) => {
-    writeJson("apps/mobile/package.json", {
-      name: "@enduragent/mobile",
-      private: true,
+    writePackage("apps/mobile", "@enduragent/mobile", {
       exports: { ".": "./src/index.ts", "./home": "./src/home/index.ts", "./blocked": null },
     });
     write("apps/mobile/src/bad.ts", `import { x } from "${specifier}";\nexport const y = x;\n`);
@@ -350,6 +420,14 @@ describe("glob and transitional workspace entries", () => {
   );
 
   it("passes the host importing an exact entry and a glob entry", () => {
+    writePackage("packages/contract", "@enduragent/contract");
+    writePackage("packages/plugin-x", "@enduragent/plugin-x");
+    writePackage("packages/host", "@enduragent/host", {
+      dependencies: {
+        "@enduragent/contract": "workspace:*",
+        "@enduragent/plugin-x": "workspace:*",
+      },
+    });
     write(
       "packages/host/src/ok.ts",
       `import { a } from "@enduragent/contract";\nimport { b } from "@enduragent/plugin-x";\nexport const y = a ?? b;\n`,
@@ -360,6 +438,10 @@ describe("glob and transitional workspace entries", () => {
   it.each(["@enduragent/host", "@enduragent/shared"])(
     "passes a transitional source edge but surfaces the WARN: %s",
     (target) => {
+      writePackage(`packages/${packageRoot(target).slice("@enduragent/".length)}`, target);
+      writePackage("packages/legacy", "@enduragent/legacy", {
+        dependencies: { [target]: "workspace:*" },
+      });
       write("packages/legacy/src/shim.ts", `import { e } from "${target}";\nexport const y = e;\n`);
       const result = runRulesAgainst(tempDir, [legacyRule]);
       expect(result.violations).toHaveLength(0);
@@ -368,10 +450,9 @@ describe("glob and transitional workspace entries", () => {
   );
 
   it("surfaces a transitional manifest edge once", () => {
+    writePackage("packages/host", "@enduragent/host");
     write("packages/legacy/src/shim.ts", 'export * from "@enduragent/host";');
-    writeJson("packages/legacy/package.json", {
-      name: "@enduragent/legacy",
-      private: true,
+    writePackage("packages/legacy", "@enduragent/legacy", {
       dependencies: { "@enduragent/host": "workspace:*" },
     });
     const result = runRulesAgainst(tempDir, [legacyRule]);
@@ -398,9 +479,10 @@ describe("glob rule dirs and subpath entries", () => {
   });
 
   it("passes a host owner manifest with a plugin-subpath source import", () => {
-    writeJson("packages/plugin-x/package.json", {
-      name: "@enduragent/plugin-x",
-      private: true,
+    writePackage("packages/host", "@enduragent/host", {
+      exports: { "./plugin": "./src/plugin.ts" },
+    });
+    writePackage("packages/plugin-x", "@enduragent/plugin-x", {
       dependencies: { "@enduragent/host": "workspace:*" },
     });
     write(
@@ -411,6 +493,10 @@ describe("glob rule dirs and subpath entries", () => {
   });
 
   it("passes a plugin importing an exact workspace entry", () => {
+    writePackage("packages/shared", "@enduragent/shared");
+    writePackage("packages/plugin-x", "@enduragent/plugin-x", {
+      dependencies: { "@enduragent/shared": "workspace:*" },
+    });
     write(
       "packages/plugin-x/src/ok.ts",
       `import { k } from "@enduragent/shared";\nexport const y = k;\n`,
@@ -434,14 +520,13 @@ describe("glob rule dirs and subpath entries", () => {
 
 describe("closed external allowlist", () => {
   it("allows only globals, relative modules, and the contract in source and runtime manifest", () => {
+    writePackage("packages/contract", "@enduragent/contract");
     write(
       "packages/client/src/ok.ts",
       `import type { Contract } from "@enduragent/contract";\nimport { local } from "./local.ts";\nexport const socket: WebSocket | null = null;\nexport const signal: AbortSignal | null = null;\nexport const timer = setTimeout;\nexport const value: Contract | null = local;\n`,
     );
     write("packages/client/src/local.ts", `export const local = null;\n`);
-    writeJson("packages/client/package.json", {
-      name: "@enduragent/client",
-      private: true,
+    writePackage("packages/client", "@enduragent/client", {
       dependencies: { "@enduragent/contract": "workspace:*" },
     });
     expect(violationsFor(clientRule)).toBe(0);
@@ -456,32 +541,96 @@ describe("closed external allowlist", () => {
     [`import 'ws';\n`, "ws"],
     [`export { value } from 'other-external';\n`, "other-external"],
     [`export const value = import("ws");\n`, "ws"],
-    [
-      `declare const require: (name: string) => unknown;\nexport const value = require('other-external');\n`,
-      "other-external",
-    ],
+    [`export const value = require('other-external');\n`, "other-external"],
+    [`import value = require("ws");\nexport { value };\n`, "ws"],
+    [`export type Value = import("other-external").Value;\n`, "other-external"],
     [`import { readFileSync } from "node:fs";\nexport { readFileSync };\n`, "node:fs"],
     [`import fs from 'fs';\nexport { fs };\n`, "fs"],
   ])("rejects closed source import form for %s", (source, specifier) => {
     write("packages/client/src/bad.ts", source);
-    writeJson("packages/client/package.json", { name: "@enduragent/client", private: true });
+    writePackage("packages/client", "@enduragent/client");
     const result = runRulesAgainst(tempDir, [clientRule]);
     expect(result.violations.map((violation) => violation.specifier)).toEqual([specifier]);
   });
 
+  it.each([
+    ["a computed import()", "export const load = (name: string) => import(name);\n"],
+    ["a computed require()", "export const load = (name: string) => require(name);\n"],
+    ["a template with a hole", "export const load = (name: string) => import(`./${name}.ts`);\n"],
+  ])("rejects %s in a source file", (_label, source) => {
+    write("packages/client/src/bad.ts", source);
+    writePackage("packages/client", "@enduragent/client");
+    const result = runRulesAgainst(tempDir, [clientRule]);
+    expect(result.violations.map((violation) => violation.ruleId)).toEqual(["R-COMPUTED"]);
+  });
+
+  it.each([
+    ["declare const", "declare const fetch: (url: string) => Promise<number>;\n"],
+    ["declare function", "declare function setTimeout(run: () => void, ms: number): number;\n"],
+    ["declare class", "declare class WebSocket {}\n"],
+    ["declare global", "declare global {\n  var localStorage: object;\n}\nexport {};\n"],
+    ["declare in a .d.ts file", "declare const process: { env: object };\n", "globals.d.ts"],
+  ])("rejects %s in a source file", (_label, source, file = "bad.ts") => {
+    write(`packages/client/src/${file}`, source);
+    writePackage("packages/client", "@enduragent/client");
+    const result = runRulesAgainst(tempDir, [clientRule]);
+    expect(result.violations.map((violation) => violation.ruleId)).toEqual(["R-AMBIENT"]);
+  });
+
+  it("passes a declare statement in a test file and a module augmentation", () => {
+    write("packages/client/src/fake.test.ts", "declare const fetch: () => number;\n");
+    write(
+      "packages/client/src/augment.ts",
+      'declare module "some-library" {\n  interface Options {\n    strict: true;\n  }\n}\nexport {};\n',
+    );
+    writePackage("packages/client", "@enduragent/client");
+    expect(violationsFor(clientRule)).toBe(0);
+  });
+
+  it("passes a computed import in a test file and a template without a hole", () => {
+    write(
+      "packages/client/src/load.test.ts",
+      "export const load = (name: string) => import(name);\n",
+    );
+    write("packages/client/src/local.ts", "export const local = null;\n");
+    write("packages/client/src/ok.ts", "export const value = import(`./local.ts`);\n");
+    writePackage("packages/client", "@enduragent/client");
+    expect(violationsFor(clientRule)).toBe(0);
+  });
+
   it("rejects an external runtime manifest dependency", () => {
     write("packages/client/src/ok.ts", `export const value = 1;\n`);
-    writeJson("packages/client/package.json", {
-      name: "@enduragent/client",
-      private: true,
+    writePackage("packages/client", "@enduragent/client", {
       dependencies: { "@enduragent/contract": "workspace:*", ws: "^8.20.0" },
     });
     const result = runRulesAgainst(tempDir, [clientRule]);
     expect(result.violations.map((violation) => violation.specifier)).toEqual(["ws"]);
   });
+
+  it("allows only the Node builtins a row names", () => {
+    const nodeRule: PackageDepRule = {
+      ...clientRule,
+      ruleId: "R-NODE",
+      allowedNode: ["node:sqlite"],
+    };
+    write("packages/client/src/driver.ts", `import "node:sqlite";\nimport "node:fs";\n`);
+    expect(runRulesAgainst(tempDir, [nodeRule]).violations).toEqual([
+      expect.objectContaining({ ruleId: "R-NODE", specifier: "node:fs" }),
+    ]);
+  });
+
+  it("checks devDependencies only where the row asks for it", () => {
+    write("packages/client/src/ok.ts", `export const value = 1;\n`);
+    writePackage("packages/client", "@enduragent/client", { devDependencies: { ws: "1.0.0" } });
+    expect(violationsFor(clientRule)).toBe(0);
+    expect(ruleIdsFor({ ...clientRule, governDevDependencies: true })).toEqual(["R-CLIENT"]);
+    expect(violationsFor({ ...clientRule, governDevDependencies: true, devExternal: ["ws"] })).toBe(
+      0,
+    );
+  });
 });
 
-describe("R7 private-package check", () => {
+describe("R7 names and private packages", () => {
   it("R7 flags an @enduragent package without private:true", () => {
     writeJson("packages/leaky/package.json", { name: "@enduragent/leaky" });
     expect(checkPrivatePackages(tempDir)).toHaveLength(1);
@@ -490,6 +639,13 @@ describe("R7 private-package check", () => {
   it("R7 passes an @enduragent package with private:true", () => {
     writeJson("packages/tight/package.json", { name: "@enduragent/tight", private: true });
     expect(checkPrivatePackages(tempDir)).toHaveLength(0);
+  });
+
+  it("R7 flags a workspace package without the @enduragent/ scope", () => {
+    writeJson("packages/plain/package.json", { name: "plain-utils", private: true });
+    expect(checkPrivatePackages(tempDir)).toEqual([
+      expect.objectContaining({ ruleId: "R7", name: "plain-utils" }),
+    ]);
   });
 });
 
@@ -528,13 +684,13 @@ describe("built entries", () => {
   });
 });
 
-describe("skip-file directive", () => {
-  it("R1 skips a violating domain file carrying the skip marker", () => {
-    write(
-      "packages/domain/src/skipped.ts",
-      `// package-deps-lint:skip-file\nimport { readFileSync } from "node:fs";\nexport const x = readFileSync;\n`,
-    );
-    expect(violationsFor(rDomain)).toBe(0);
+describe("skip-file marker", () => {
+  it.each([
+    `// package-deps-lint:skip-file\nimport { readFileSync } from "node:fs";\nexport const x = readFileSync;\n`,
+    `export const marker = "package-deps-lint:skip-file";\nimport { readFileSync } from "node:fs";\nexport const x = readFileSync;\n`,
+  ])("R1 scans a violating domain file that carries the old skip marker", (source) => {
+    write("packages/domain/src/skipped.ts", source);
+    expect(ruleIdsFor(rDomain)).toEqual(["R1"]);
   });
 });
 
@@ -552,6 +708,12 @@ describe("matchers", () => {
     expect(packageRoot("@enduragent/plugin-x/migrate")).toBe("@enduragent/plugin-x");
     expect(packageRoot("@enduragent/domain")).toBe("@enduragent/domain");
   });
+
+  it("externalRoot names the package a specifier must be declared as", () => {
+    expect(externalRoot("expo/fetch")).toBe("expo");
+    expect(externalRoot("@react-native/metro-config/x")).toBe("@react-native/metro-config");
+    expect(externalRoot("zod")).toBe("zod");
+  });
 });
 
 describe("real repository", () => {
@@ -560,12 +722,11 @@ describe("real repository", () => {
   });
 
   it("has no transitional edges", { timeout: 15_000 }, () => {
-    expect(runRulesAgainst(".", RULES).warnEdges).toEqual([]);
+    expect(runRulesAgainst(".", RULES, ZONES).warnEdges).toEqual([]);
   });
 
-  it("scans every package in the table", { timeout: 15_000 }, () => {
-    const result = runRulesAgainst(".", RULES);
-    expect(result.notPresent).toEqual([]);
-    expect(result.scannedFileCount).toBeGreaterThan(0);
+  it("gives every workspace folder exactly one rule and scans it", { timeout: 15_000 }, () => {
+    expect(checkCompleteness(".", RULES)).toEqual([]);
+    expect(runRulesAgainst(".", RULES, ZONES).scannedFileCount).toBeGreaterThan(0);
   });
 });
