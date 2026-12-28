@@ -7,7 +7,7 @@
     "check": "turbo run typecheck && pnpm check:types && pnpm test && pnpm lint && pnpm fmt:check && pnpm check:code-quality && pnpm check:ts-only && pnpm check:package-deps && pnpm check:trademarks && pnpm check:fixture-privacy && pnpm check:test-determinism && pnpm check:tracked-ignored",
     "check:types": "tsc -p tsconfig.check.json",
     "test": "vitest run",
-    "lint": "oxlint",
+    "lint": "pnpm mobile types && oxlint",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
     "check:code-quality": "node tools/check-code-quality.ts",
